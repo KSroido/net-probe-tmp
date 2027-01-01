@@ -1,0 +1,20 @@
+name: apk-probe2
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: api + follow download 1MB
+        run: |
+          curl -sS -m 60 -o api.bin -w "api http=%{http_code} size=%{size_download}\n" \
+            -H "x-sv: 29" -H "x-abis: arm64-v8a,armeabi-v7a,armeabi" -H "x-gp: 1" \
+            -A "APKPure/3.20.19 (AUTO)" \
+            "https://api.pureapk.com/m/v3/cms/app_version?hl=en-US&package_name=com.supercell.clashofclans"
+          python3 - <<'PY'
+          import re,subprocess,os
+          raw=open('api.bin','rb').read().decode('latin1')
+          u=re.search(r'https://download\.pureapk\.com/b/APK/[A-Za-z0-9_\-=]+\?[!-~]+',raw)[0]
+          out=subprocess.run(['curl','-sS','-L','-m','180','-r','0-1048575','-o','slice.bin','-w','http=%{http_code} size=%{size_download} speed=%{speed_download} ip=%{remote_ip} url=%{url_effective}\n',u],capture_output=True,text=True)
+          print('DL:',out.stdout[-300:], out.stderr[:200])
+          print('magic', open('slice.bin','rb').read(4) if os.path.exists('slice.bin') else None, os.path.getsize('slice.bin') if os.path.exists('slice.bin') else 0)
+          PY
