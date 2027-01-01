@@ -1,0 +1,16 @@
+name: probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        run: |
+          echo "== runner ip"; curl -s -m 15 https://ipinfo.io/json || true
+          echo; echo "== d.apkpure.com HEAD"
+          curl -s -m 25 -D- -o /dev/null -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" "https://d.apkpure.com/b/APK/com.supercell.clashofclans?version=latest" | head -25
+          echo "== d.apkpure.com GET"
+          curl -s -m 25 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36" -o body.txt -w "status=%{http_code} size=%{size_download}\n" "https://d.apkpure.com/b/APK/com.supercell.clashofclans?version=latest"
+          head -c 200 body.txt; echo
+          echo "== play store"
+          curl -s -m 25 -o ps.html -w "status=%{http_code} size=%{size_download}\n" "https://play.google.com/store/apps/details?id=com.supercell.clashofclans&hl=en&gl=US"
