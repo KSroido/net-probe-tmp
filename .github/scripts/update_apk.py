@@ -12,9 +12,14 @@
   4. 写入 download/latest.json（version / versionCode / fileName / key / size / uploadDate / updatedAt），
      供 /apk 页面读取。
 
+存储读写走 R2 的 S3 兼容接口（boto3）：1 GB 的 apk 必须 multipart 上传——
+CF API Token 的 REST 对象接口 PUT 会 413，wrangler 的 r2 object put 封顶 300 MiB，
+只有 S3 接口能传。
+
 环境变量：
-  CLOUDFLARE_API_TOKEN   （GitHub Actions secret）需要 Account → Workers R2 Storage: Edit 权限
-  CLOUDFLARE_ACCOUNT_ID  （非机密，可写在 workflow 里或仓库 variable）
+  R2_ACCESS_KEY_ID       （GitHub Actions secret）R2 API Token 的 Access Key ID（Object Read & Write，限桶 clashpost-static）
+  R2_SECRET_ACCESS_KEY   （GitHub Actions secret）对应的 Secret Access Key
+  CLOUDFLARE_ACCOUNT_ID  （非机密，仓库 variable 或 workflow 里写死）
   FORCE                  可选，"1" 时忽略版本比较强制重新下载
 """
 import base64
@@ -24,10 +29,14 @@ import re
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+
+import boto3
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 API_URL = (
     "https://api.pureapk.com/m/v3/cms/app_version"
@@ -49,19 +58,27 @@ META_KEY = PREFIX + "latest.json"
 APK_EXT_RE = re.compile(r"\.(apk|apkm|xapk)$", re.I)
 APK_CONTENT_TYPE = "application/vnd.android.package-archive"
 
-ACCOUNT_ID = os.environ["CLOUDFLARE_ACCOUNT_ID"]
-TOKEN = os.environ["CLOUDFLARE_API_TOKEN"]
+ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "38664fd33642526326448aca6fc91ce9"
 FORCE = os.environ.get("FORCE", "").strip().lower() in ("1", "true", "yes")
-BUCKET_API = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/r2/buckets/{BUCKET}"
-AUTH = {"Authorization": f"Bearer {TOKEN}"}
+
+s3 = boto3.client(
+    "s3",
+    endpoint_url=f"https://{ACCOUNT_ID}.r2.cloudflarestorage.com",
+    aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+    aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+    region_name="auto",
+    config=Config(retries={"max_attempts": 5, "mode": "standard"}, signature_version="s3v4"),
+)
+# 1 GB 文件用 64 MiB 分片 × 4 并发上传
+TRANSFER_CONFIG = TransferConfig(
+    multipart_threshold=64 * 1024 * 1024,
+    multipart_chunksize=64 * 1024 * 1024,
+    max_concurrency=4,
+)
 
 
 def log(*args):
     print(*args, flush=True)
-
-
-def obj_url(key):
-    return f"{BUCKET_API}/objects/{urllib.parse.quote(key, safe='/')}"
 
 
 def b64url_decode(s):
@@ -87,55 +104,36 @@ def cmp_version(a, b):
     return (ka > kb) - (ka < kb)
 
 
-def r2_request(method, url, data=None, content_type=None):
-    headers = dict(AUTH)
-    if content_type:
-        headers["Content-Type"] = content_type
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+def s3_get_bytes(key):
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as e:
-        body = e.read()
-        if e.code == 404:
-            return 404, body
-        raise RuntimeError(f"R2 {method} {url} -> HTTP {e.code}: {body[:300]!r}")
+        obj = s3.get_object(Bucket=BUCKET, Key=key)
+        return obj["Body"].read()
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404", "NotFound"):
+            return None
+        raise
 
 
-def r2_get_bytes(key):
-    status, body = r2_request("GET", obj_url(key))
-    return body if status == 200 else None
+def s3_put_bytes(key, data, content_type):
+    s3.put_object(Bucket=BUCKET, Key=key, Body=data, ContentType=content_type)
 
 
-def r2_put_bytes(key, data, content_type):
-    status, body = r2_request("PUT", obj_url(key), data=data, content_type=content_type)
-    if status != 200:
-        raise RuntimeError(f"PUT {key} -> HTTP {status}: {body[:300]!r}")
+def s3_upload_file(key, path, content_type):
+    s3.upload_file(path, BUCKET, key, ExtraArgs={"ContentType": content_type}, Config=TRANSFER_CONFIG)
 
 
-def r2_put_file(key, path, content_type):
-    """大文件上传用 wrangler（REST API 的 PUT object 会 413，不支持 1GB 对象）。
-    wrangler 的 r2 object put --remote 直接复用 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID。"""
-    cmd = [
-        "npx", "--yes", "wrangler@4", "r2", "object", "put", f"{BUCKET}/{key}",
-        "--file", path, "--content-type", content_type, "--remote",
-    ]
-    subprocess.run(cmd, check=True)
+def s3_list(prefix):
+    keys = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=BUCKET, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            keys.append(obj["Key"])
+    return keys
 
 
-def r2_list(prefix):
-    url = f"{BUCKET_API}/objects?prefix={urllib.parse.quote(prefix)}&limit=1000"
-    status, body = r2_request("GET", url)
-    if status != 200:
-        raise RuntimeError(f"LIST {prefix} -> HTTP {status}: {body[:300]!r}")
-    payload = json.loads(body)
-    return payload.get("result") or []
-
-
-def r2_delete(key):
-    status, body = r2_request("DELETE", obj_url(key))
-    if status not in (200, 204):
-        raise RuntimeError(f"DELETE {key} -> HTTP {status}: {body[:300]!r}")
+def s3_delete(key):
+    s3.delete_object(Bucket=BUCKET, Key=key)
 
 
 def fetch_latest_from_apkpure():
@@ -179,9 +177,10 @@ def fetch_latest_from_apkpure():
 def main():
     log(f"FORCE={FORCE}")
     latest = fetch_latest_from_apkpure()
-    log(f"[latest] version={latest['version']} file={latest['fileName']!r} size={latest['size']} vc={latest['versionCode']}")
+    log(f"[latest] version={latest['version']} file={latest['fileName']!r} "
+        f"size={latest['size']} vc={latest['versionCode']}")
 
-    raw_meta = r2_get_bytes(META_KEY)
+    raw_meta = s3_get_bytes(META_KEY)
     prev = json.loads(raw_meta) if raw_meta else None
     prev_version = (prev or {}).get("version")
     log(f"[stored] version={prev_version}")
@@ -196,11 +195,10 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = os.path.join(tmpdir, safe_name)
-        env = dict(os.environ)
         r = subprocess.run(
             ["curl", "-fsSL", "--retry", "3", "--retry-delay", "5", "-A", DOWNLOAD_UA,
              "-o", tmp, "-w", "%{http_code} %{size_download} %{speed_download}", latest["url"]],
-            capture_output=True, text=True, env=env,
+            capture_output=True, text=True,
         )
         if r.returncode != 0:
             raise RuntimeError(f"下载失败: {r.stderr[:500]}")
@@ -214,16 +212,15 @@ def main():
         if latest["size"] and latest["size"] != size:
             log(f"[warn] 大小与 api 给的 {latest['size']} 不一致（实际 {size}）")
 
-        r2_put_file(key, tmp, APK_CONTENT_TYPE)
+        s3_upload_file(key, tmp, APK_CONTENT_TYPE)
         log(f"[r2] uploaded {key} ({size} bytes)")
 
     # 只保留最新的一个安装包
-    for obj in r2_list(PREFIX):
-        k = obj["key"]
+    for k in s3_list(PREFIX):
         if k == key or k == META_KEY:
             continue
         if APK_EXT_RE.search(k):
-            r2_delete(k)
+            s3_delete(k)
             log(f"[r2] deleted old {k}")
 
     now = datetime.now(timezone.utc)
@@ -236,7 +233,7 @@ def main():
         "uploadDate": now.strftime("%Y-%m-%d"),
         "updatedAt": now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z",
     }
-    r2_put_bytes(META_KEY, (json.dumps(meta, indent=2, ensure_ascii=False) + "\n").encode(),
+    s3_put_bytes(META_KEY, (json.dumps(meta, indent=2, ensure_ascii=False) + "\n").encode(),
                  "application/json; charset=utf-8")
     log(f"[meta] {META_KEY}: {json.dumps(meta, ensure_ascii=False)}")
     log("DONE")
