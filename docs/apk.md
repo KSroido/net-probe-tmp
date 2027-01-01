@@ -16,7 +16,7 @@ import { ASSET_HOST } from "@cfg/mirror.config.mts";
 
 const disableDownloading = false;
 const apkVersion = ref("19.32.21");
-const apkUploadDate = ref("2026-12-16");
+const apkUploadDate = ref("2027-01-01");
 const apkFileSize = ref("1.00 GB");
 const apkFileName = ref("Clash_of_Clans_v19.32.21_apkpure.com.apk");
 const systemRequirement = "Android 7.0+";
