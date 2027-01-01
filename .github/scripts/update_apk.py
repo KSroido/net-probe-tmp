@@ -114,13 +114,11 @@ def r2_put_bytes(key, data, content_type):
 
 
 def r2_put_file(key, path, content_type):
+    """大文件上传用 wrangler（REST API 的 PUT object 会 413，不支持 1GB 对象）。
+    wrangler 的 r2 object put --remote 直接复用 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID。"""
     cmd = [
-        "curl", "-fsS", "-X", "PUT", "--retry", "3", "--retry-delay", "3",
-        "-H", f"Authorization: Bearer {TOKEN}",
-        "-H", f"Content-Type: {content_type}",
-        "-H", "Expect:",
-        "--data-binary", f"@{path}",
-        obj_url(key),
+        "npx", "--yes", "wrangler@4", "r2", "object", "put", f"{BUCKET}/{key}",
+        "--file", path, "--content-type", content_type, "--remote",
     ]
     subprocess.run(cmd, check=True)
 
