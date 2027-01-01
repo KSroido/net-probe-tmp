@@ -27,9 +27,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: 安装 boto3
+        run: python3 -m pip install --quiet --break-system-packages boto3
+
       - name: 抓取并更新 R2 里的安装包
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          # R2 的 S3 兼容接口凭据（Access Key ID / Secret Access Key），只对 clashpost-static 有 Object Read & Write
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '38664fd33642526326448aca6fc91ce9' }}
           FORCE: ${{ inputs.force }}
         run: python3 .github/scripts/update_apk.py
